@@ -26,8 +26,8 @@ public class QiniuService extends AbstractIFileService {
     private QiniuTemplate qiniuTemplate;
 
     @Override
-    protected FilePojo uploadFile(MultipartFile file) {
-        return qiniuTemplate.upload(file);
+    protected FilePojo uploadFile(MultipartFile file, FilePojo filePojo) {
+        return qiniuTemplate.upload(file, filePojo);
     }
 
     @Override
@@ -37,7 +37,7 @@ public class QiniuService extends AbstractIFileService {
 
     @Override
     protected void deleteFile(String objectPath) {
-        if(StrUtil.isNotEmpty(objectPath)){
+        if (StrUtil.isNotEmpty(objectPath)) {
             qiniuTemplate.delete(objectPath);
         }
     }

@@ -25,7 +25,7 @@ public class OssService extends AbstractIFileService {
     private OssTemplate ossTemplate;
 
     @Override
-    protected FilePojo uploadFile(MultipartFile file) {
+    protected FilePojo uploadFile(MultipartFile file, FilePojo filePojo) {
         return ossTemplate.upload(file);
     }
 

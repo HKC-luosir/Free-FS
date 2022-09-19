@@ -20,4 +20,6 @@ public class QiniuProperties {
     private String bucket;
 
     private String path;
+
+    private String prefixUrl;
 }
