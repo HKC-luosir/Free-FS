@@ -26,7 +26,7 @@ public class LocalService extends AbstractIFileService {
     private LocalTemplate localTemplate;
 
     @Override
-    protected FilePojo uploadFile(MultipartFile file) {
+    protected FilePojo uploadFile(MultipartFile file, FilePojo filePojo) {
         return localTemplate.upload(file);
     }
 

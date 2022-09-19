@@ -99,14 +99,18 @@ public abstract class AbstractIFileService extends ServiceImpl<FileMapper, FileP
             throw new BusinessException("文件不能为空");
         }
         for (MultipartFile file : files) {
-            FilePojo filePojo = uploadFile(file);
             String dirId = dirIds.substring(dirIds.lastIndexOf(CommonConstant.DIR_SPLIT) + 1);
+            FilePojo parent = null;
+            Long parentId;
             if (CommonConstant.DIR_SPLIT.equals(dirId) || StringUtils.isEmpty(dirId)) {
-                filePojo.setParentId(CommonConstant.ROOT_PARENT_ID);
+                parentId = CommonConstant.ROOT_PARENT_ID;
             } else {
-                FilePojo p = baseMapper.selectById(Long.parseLong(dirId));
-                filePojo.setParentId(p.getId());
+                parent = baseMapper.selectById(Long.parseLong(dirId));
+                parentId = parent.getId();
             }
+
+            FilePojo filePojo = uploadFile(file, parent);
+            filePojo.setParentId(parentId);
             int flag = 0;
             filePojo.setName(recursionFindName(filePojo.getName(), filePojo.getName(), filePojo.getParentId(), flag));
             if (baseMapper.insert(filePojo) <= 0) {
@@ -142,7 +146,7 @@ public abstract class AbstractIFileService extends ServiceImpl<FileMapper, FileP
      *
      * @param file
      */
-    protected abstract FilePojo uploadFile(MultipartFile file);
+    protected abstract FilePojo uploadFile(MultipartFile file, FilePojo filePojo);
 
 
     @Override
@@ -325,7 +329,7 @@ public abstract class AbstractIFileService extends ServiceImpl<FileMapper, FileP
         if (filePojo != null && filePojo.getParentId() != null && filePojo.getParentId() != -1) {
             getParentList(list, filePojo.getParentId());
         }
-        if(CollUtil.isNotEmpty(list)){
+        if (CollUtil.isNotEmpty(list)) {
             list.sort(Comparator.comparing(FilePojo::getId));
         }
         return list;
