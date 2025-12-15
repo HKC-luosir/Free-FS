@@ -30,6 +30,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.io.InputStream;
 import java.time.LocalDateTime;
@@ -443,31 +445,49 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
         if (CollUtil.isEmpty(fileIds)) {
             return;
         }
-
         String userId = StpUtil.getLoginIdAsString();
-
         Set<String> allFileIds = collectFileIdsRecursively(
                 fileIds,
                 userId,
                 wrapper -> wrapper.and(FILE_INFO.IS_DELETED.eq(true)) // 只能删除回收站中的
         );
-
         if (CollUtil.isEmpty(allFileIds)) {
             throw new BusinessException("未找到要删除的文件或文件夹");
         }
-
-        // 查询所有文件信息（用于删除物理文件）
         List<FileInfo> allFiles = listByIds(allFileIds);
+        // 找出需要删除物理文件的（没有其他引用的）
+        List<FileInfo> physicalFilesToDelete = new ArrayList<>();
+        for (FileInfo file : allFiles) {
+            if (StrUtil.isBlank(file.getObjectKey())) {
+                continue;
+            }
 
-        // 批量删除物理文件
-        allFiles.stream()
-                .filter(file -> !file.getIsDir())
-                .forEach(this::deletePhysicalFile);
+            // 查询除了本次要删除的文件外，还有没有其他文件引用这个objectKey
+            long count = this.count(new QueryWrapper()
+                    .where(FILE_INFO.OBJECT_KEY.eq(file.getObjectKey())
+                            .and(FILE_INFO.ID.notIn(allFileIds))));
 
-        // 批量删除数据库记录
+            if (count == 0) {
+                physicalFilesToDelete.add(file);
+            }
+        }
+
         removeByIds(allFileIds);
 
-        log.info("用户 {} 永久删除文件/文件夹，共 {} 项", userId, allFileIds.size());
+        TransactionSynchronizationManager.registerSynchronization(
+                new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        for (FileInfo file : physicalFilesToDelete) {
+                            try {
+                                deletePhysicalFile(file);
+                            } catch (Exception e) {
+                                log.error("删除物理文件失败: {}", file.getObjectKey(), e);
+                            }
+                        }
+                    }
+                }
+        );
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -499,10 +519,8 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
     public List<FileVO> getList(FileQry qry) {
         String userId = StpUtil.getLoginIdAsString();
         String storagePlatformSettingId = StoragePlatformContextHolder.getConfigId();
-
         // 构建查询条件
         QueryWrapper wrapper = new QueryWrapper();
-
         wrapper.select(
                         "fi.*",
                         "CASE WHEN fuf.file_id IS NOT NULL THEN 1 ELSE 0 END AS is_favorite"
@@ -518,11 +536,19 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
         } else {
             wrapper.and(FILE_INFO.STORAGE_PLATFORM_SETTING_ID.eq(storagePlatformSettingId));
         }
+        // 最近使用过滤（优先级最高）
+        if (Boolean.TRUE.equals(qry.getIsRecents())) {
+            wrapper.and(FILE_INFO.IS_DIR.eq(false))
+                    .orderBy(FILE_INFO.LAST_ACCESS_TIME.desc())
+                    .limit(8);  // 限制返回 8 条
+
+            log.info("用户 {} 查询最近使用文件", userId);
+            return this.listAs(wrapper, FileVO.class);
+        }
         // 收藏过滤
         if (Boolean.TRUE.equals(qry.getIsFavorite()) && qry.getParentId() == null) {
             wrapper.and("fuf.file_id IS NOT NULL");
         }
-
         // 父目录过滤
         if (qry.getParentId() == null) {
             wrapper.and(FILE_INFO.PARENT_ID.isNull());
@@ -537,15 +563,14 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
                             .or(FILE_INFO.DISPLAY_NAME.like(keyword))
             );
         }
-
         // 文件类型过滤
         applyFileTypeFilter(wrapper, qry);
+        // 排序
         String orderBy = StrUtil.toUnderlineCase(qry.getOrderBy());
         boolean isAsc = "ASC".equalsIgnoreCase(qry.getOrderDirection());
         wrapper.orderBy(FILE_INFO.IS_DIR.desc())
                 .orderBy(FILE_INFO.UPDATE_TIME.desc())
                 .orderBy(orderBy, isAsc);
-
         return this.listAs(wrapper, FileVO.class);
     }
 
@@ -607,23 +632,27 @@ public class FileInfoServiceImpl extends ServiceImpl<FileInfoMapper, FileInfo> i
      * 按分类筛选
      */
     private void applyFilterByCategory(QueryWrapper wrapper, FileTypeEnum.FileCategory category) {
+        List<String> categorySuffixes = FileTypeEnum.getSuffixesByCategory(category);
+
         if (category == FileTypeEnum.FileCategory.OTHER) {
-            // 其他类型：排除所有已知后缀
-            List<String> knownSuffixes = FileTypeEnum.getAllKnownSuffixes();
+            // OTHER 分类：匹配 OTHER 分类的已知后缀 + 所有未知后缀
+            List<String> allOtherKnownSuffixes = FileTypeEnum.getAllKnownSuffixesExcluding(FileTypeEnum.FileCategory.OTHER);
+
             wrapper.and(FILE_INFO.IS_DIR.eq(false))
                     .and(
-                            FILE_INFO.SUFFIX.notIn(knownSuffixes)
+                            FILE_INFO.SUFFIX.in(categorySuffixes) // zip、rar 等
+                                    .or(FILE_INFO.SUFFIX.notIn(allOtherKnownSuffixes)) // 真正的未知类型
                                     .or(FILE_INFO.SUFFIX.isNull().or(FILE_INFO.SUFFIX.eq("")))
                     );
         } else {
-            // 常规分类：获取该分类下所有后缀
-            List<String> categorySuffixes = FileTypeEnum.getSuffixesByCategory(category);
+            // 常规分类：直接匹配后缀
             if (!categorySuffixes.isEmpty()) {
                 wrapper.and(FILE_INFO.IS_DIR.eq(false))
                         .and(FILE_INFO.SUFFIX.in(categorySuffixes));
             }
         }
     }
+
 
     /**
      * 按具体类型筛选
