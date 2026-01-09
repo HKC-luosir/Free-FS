@@ -5,6 +5,11 @@ spring:
     username: root
     password: root
     driver-class-name: com.mysql.cj.jdbc.Driver
+    # postgresql数据库配置
+#    url: jdbc:postgresql://127.0.0.1:5432/free-fs?useUnicode=true&characterEncoding=utf8&useSSL=true&autoReconnect=true&reWriteBatchedInserts=true
+#    username: postgres
+#    password: postgres
+#    driver-class-name: org.postgresql.Driver
     # 数据源配置
     hikari:
       # 最大连接池数量
@@ -27,7 +32,7 @@ spring:
     redis:
       host: 127.0.0.1
       port: 6379
-      password: 123456
+      password: insentek
       database: 0
       # 连接超时时间
       timeout: 10s
@@ -54,13 +59,16 @@ redisson:
   config: |
     singleServerConfig:
       address: "redis://127.0.0.1:6379"
-      password: "123456"
+      password: "insentek"
       database: 0
       timeout: 3000 
       connectionPoolSize: 64
       connectionMinimumIdleSize: 10
 
 fs:
+  # 分享配置
+  share:
+    domain: ${FS_SHARE_DOMAIN:http://localhost:5173}
   # 预览配置
   preview:
     # 预览文件流处理地址，默认是本服务地址,端口号
