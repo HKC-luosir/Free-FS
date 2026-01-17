@@ -1,7 +1,6 @@
 package com.xddcodec.fs.file.service.impl;
 
 import cn.dev33.satoken.stp.StpUtil;
-
 import cn.hutool.core.util.IdUtil;
 import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.spring.service.impl.ServiceImpl;
@@ -17,18 +16,18 @@ import com.xddcodec.fs.file.domain.vo.CheckUploadResultVO;
 import com.xddcodec.fs.file.domain.vo.FileDownloadVO;
 import com.xddcodec.fs.file.domain.vo.FileTransferTaskVO;
 import com.xddcodec.fs.file.domain.vo.InitDownloadResultVO;
+import com.xddcodec.fs.file.enums.TransferTaskStatus;
 import com.xddcodec.fs.file.enums.TransferTaskType;
-import com.xddcodec.fs.file.handler.UploadTaskExceptionHandler;
 import com.xddcodec.fs.file.handler.DownloadTaskExceptionHandler;
+import com.xddcodec.fs.file.handler.UploadTaskExceptionHandler;
 import com.xddcodec.fs.file.mapper.FileTransferTaskMapper;
 import com.xddcodec.fs.file.service.FileInfoService;
 import com.xddcodec.fs.file.service.FileTransferTaskService;
-import com.xddcodec.fs.file.enums.TransferTaskStatus;
+import com.xddcodec.fs.file.service.TransferSseService;
 import com.xddcodec.fs.framework.common.exception.BusinessException;
 import com.xddcodec.fs.framework.common.exception.StorageOperationException;
 import com.xddcodec.fs.framework.common.utils.FileUtils;
 import com.xddcodec.fs.framework.common.utils.StringUtils;
-import com.xddcodec.fs.file.service.TransferSseService;
 import com.xddcodec.fs.storage.facade.StorageServiceFacade;
 import com.xddcodec.fs.storage.plugin.core.IStorageOperationService;
 import com.xddcodec.fs.storage.plugin.core.context.StoragePlatformContextHolder;
@@ -37,10 +36,8 @@ import com.xddcodec.fs.system.service.SysUserTransferSettingService;
 import io.github.linpeilie.Converter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.InputStreamResource;
-import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -49,7 +46,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.LocalDateTime;
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 
 import static com.xddcodec.fs.file.domain.table.FileInfoTableDef.FILE_INFO;
@@ -57,7 +53,7 @@ import static com.xddcodec.fs.file.domain.table.FileTransferTaskTableDef.FILE_TR
 
 /**
  * 文件传输任务服务实现
- * 
+ *
  * @author xddcode
  */
 @Slf4j
@@ -71,10 +67,6 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
     private final TransferTaskCacheManager cacheManager;
     private final UploadTaskExceptionHandler exceptionHandler;
     private final DownloadTaskExceptionHandler downloadExceptionHandler;
-    @Qualifier("chunkUploadExecutor")
-    private final ThreadPoolTaskExecutor chunkUploadExecutor;
-    @Qualifier("fileMergeExecutor")
-    private final ThreadPoolTaskExecutor fileMergeExecutor;
     private final StorageServiceFacade storageServiceFacade;
     private final SysUserTransferSettingService userTransferSettingService;
     @Value("${spring.application.name:free-fs}")
@@ -93,25 +85,25 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
         queryWrapper.orderBy(FILE_TRANSFER_TASK.CREATED_AT.asc());
         List<FileTransferTask> tasks = this.list(queryWrapper);
         List<FileTransferTaskVO> voList = converter.convert(tasks, FileTransferTaskVO.class);
-        
+
         // 计算并填充进度相关字段
         for (FileTransferTaskVO vo : voList) {
             calculateProgressFields(vo);
         }
-        
+
         return voList;
     }
-    
+
     /**
      * 计算并填充进度相关字段
      */
     private void calculateProgressFields(FileTransferTaskVO vo) {
         String taskId = vo.getTaskId();
-        
+
         // 获取已传输字节数（上传和下载都使用相同的缓存键）
         long transferredBytes = cacheManager.getTransferredBytes(taskId);
         vo.setUploadedSize(transferredBytes); // 字段名为 uploadedSize，但对下载任务也表示已下载字节数
-        
+
         // 计算进度百分比（整数，0-100）
         if (vo.getFileSize() != null && vo.getFileSize() > 0) {
             double progressPercent = (transferredBytes * 100.0) / vo.getFileSize();
@@ -121,20 +113,20 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
         } else {
             vo.setProgress(0);
         }
-        
+
         // 计算速度和剩余时间（仅对进行中的任务）
-        if (vo.getStatus() != null && 
+        if (vo.getStatus() != null &&
             (vo.getStatus().name().equals("uploading") || vo.getStatus().name().equals("downloading"))) {
-            
+
             Long startTime = cacheManager.getStartTime(taskId);
             if (startTime != null && transferredBytes > 0) {
                 long elapsedSeconds = (System.currentTimeMillis() - startTime) / 1000;
-                
+
                 if (elapsedSeconds > 0) {
                     // 计算平均速度 (bytes/s)
                     long speed = transferredBytes / elapsedSeconds;
                     vo.setSpeed(speed);
-                    
+
                     // 计算剩余时间（秒）
                     if (speed > 0 && vo.getFileSize() != null) {
                         long remainingBytes = vo.getFileSize() - transferredBytes;
@@ -205,7 +197,7 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
             cacheManager.recordStartTime(task.getTaskId());
 
             // 推送初始化成功状态事件
-            transferSseService.sendStatusEvent(userId, taskId, 
+            transferSseService.sendStatusEvent(userId, taskId,
                 TransferTaskStatus.initialized.name(), "任务初始化成功");
 
             log.info("初始化上传成功: fileName={}", cmd.getFileName());
@@ -230,7 +222,7 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
             }
             updateTaskStatus(task, TransferTaskStatus.checking);
 
-            transferSseService.sendStatusEvent(userId, taskId, 
+            transferSseService.sendStatusEvent(userId, taskId,
                 TransferTaskStatus.checking.name(), "正在校验文件");
 
             // 检查同存储平台是否存在相同MD5的文件（秒传）
@@ -267,9 +259,9 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
             updateTaskStatus(task, TransferTaskStatus.uploading);
 
             // 推送可以开始上传状态事件
-            transferSseService.sendStatusEvent(userId, taskId, 
+            transferSseService.sendStatusEvent(userId, taskId,
                 TransferTaskStatus.uploading.name(), "校验完成，可以开始上传");
-            
+
             return CheckUploadResultVO.builder()
                     .isQuickUpload(false)
                     .taskId(taskId)
@@ -334,7 +326,7 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
             cacheManager.cleanTask(taskId);
 
             // 推送完成事件
-            transferSseService.sendCompleteEvent(task.getUserId(), taskId, fileId, 
+            transferSseService.sendCompleteEvent(task.getUserId(), taskId, fileId,
                 displayName, task.getFileSize());
 
             log.info("秒传成功: taskId={}, newFileId={}, refObjectKey={}",
@@ -362,15 +354,12 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
     public void uploadChunk(byte[] fileBytes, UploadChunkCmd cmd) {
         String taskId = cmd.getTaskId();
         Integer chunkIndex = cmd.getChunkIndex();
-        // 异步上传分片
-        CompletableFuture.runAsync(() -> {
-            try {
-                doUploadChunk(fileBytes, cmd);
-            } catch (Exception e) {
-                log.error("分片上传失败: taskId={}, chunkIndex={}", taskId, cmd.getChunkIndex(), e);
-                exceptionHandler.handleChunkUploadFailed(taskId, chunkIndex, e.getMessage(), e);
-            }
-        }, chunkUploadExecutor);
+        try {
+            doUploadChunk(fileBytes, cmd);
+        } catch (Exception e) {
+            log.error("分片上传失败: taskId={}, chunkIndex={}", taskId, cmd.getChunkIndex(), e);
+            exceptionHandler.handleChunkUploadFailed(taskId, chunkIndex, e.getMessage(), e);
+        }
     }
 
     /**
@@ -415,7 +404,7 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
         // 推送进度事件
         Integer uploadedChunks = cacheManager.getTransferredChunks(taskId);
         long uploadedBytes = cacheManager.getTransferredBytes(taskId);
-        transferSseService.sendProgressEvent(task.getUserId(), taskId, 
+        transferSseService.sendProgressEvent(task.getUserId(), taskId,
             uploadedBytes, task.getFileSize(), uploadedChunks, task.getTotalChunks());
 
         log.info("分片上传成功: taskId={}, chunkIndex={}, progress={}/{}",
@@ -428,29 +417,29 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
         try {
             task = getTaskFromCacheOrDB(taskId);
             TransferTaskStatus currentStatus = task.getStatus();
-            
+
             // 验证当前状态是否支持暂停（上传或下载中）
             if (!TransferTaskStatus.uploading.equals(currentStatus)
                     && !TransferTaskStatus.downloading.equals(currentStatus)) {
                 throw new BusinessException("当前任务状态不支持暂停操作: " + currentStatus);
             }
-            
+
             // 验证状态转换合法性
             validateStateTransition(currentStatus, TransferTaskStatus.paused);
-            
+
             // 更新数据库状态
             updateTaskStatus(task, TransferTaskStatus.paused);
-            
+
             // 推送暂停状态事件
             String taskTypeDesc = task.getTaskType() == TransferTaskType.upload ? "上传" : "下载";
-            transferSseService.sendStatusEvent(task.getUserId(), taskId, 
+            transferSseService.sendStatusEvent(task.getUserId(), taskId,
                 TransferTaskStatus.paused.name(), taskTypeDesc + "任务已暂停");
-            
+
             log.info("暂停{}任务: taskId={}, taskType={}", taskTypeDesc, taskId, task.getTaskType());
         } catch (Exception e) {
             log.error("暂停失败: taskId={}", taskId, e);
             if (task != null) {
-                transferSseService.sendErrorEvent(task.getUserId(), taskId, 
+                transferSseService.sendErrorEvent(task.getUserId(), taskId,
                     "PAUSE_FAILED", "暂停失败: " + e.getMessage());
             }
             throw new StorageOperationException("暂停失败: " + e.getMessage(), e);
@@ -463,20 +452,20 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
         try {
             task = getTaskFromCacheOrDB(taskId);
             TransferTaskStatus currentStatus = task.getStatus();
-            
+
             // 验证当前状态是否支持恢复
             if (!TransferTaskStatus.paused.equals(currentStatus)) {
                 throw new BusinessException("当前任务状态不支持继续操作: " + currentStatus);
             }
-            
+
             // 根据任务类型确定目标状态
             TransferTaskStatus newStatus = task.getTaskType() == TransferTaskType.upload
                     ? TransferTaskStatus.uploading
                     : TransferTaskStatus.downloading;
-            
+
             // 验证状态转换合法性
             validateStateTransition(currentStatus, newStatus);
-            
+
             // 更新任务状态
             updateTaskStatus(task, newStatus);
 
@@ -489,18 +478,18 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
                 Set<Integer> downloadedChunks = getDownloadedChunks(taskId);
                 transferredCount = downloadedChunks.size();
             }
-            
+
             // 推送恢复状态事件
             String taskTypeDesc = task.getTaskType() == TransferTaskType.upload ? "上传" : "下载";
-            transferSseService.sendStatusEvent(task.getUserId(), taskId, 
+            transferSseService.sendStatusEvent(task.getUserId(), taskId,
                 newStatus.name(), taskTypeDesc + "任务已恢复");
-            
-            log.info("继续{}任务成功: taskId={}, taskType={}, transferredChunks={}/{}", 
+
+            log.info("继续{}任务成功: taskId={}, taskType={}, transferredChunks={}/{}",
                 taskTypeDesc, taskId, task.getTaskType(), transferredCount, task.getTotalChunks());
         } catch (Exception e) {
             log.error("继续任务失败: taskId={}", taskId, e);
             if (task != null) {
-                transferSseService.sendErrorEvent(task.getUserId(), taskId, 
+                transferSseService.sendErrorEvent(task.getUserId(), taskId,
                     "RESUME_FAILED", "继续任务失败: " + e.getMessage());
             }
             throw new StorageOperationException("继续任务失败: " + e.getMessage(), e);
@@ -525,25 +514,25 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
             if (TransferTaskStatus.completed.equals(currentStatus)) {
                 throw new BusinessException("任务已完成，无法取消");
             }
-            
+
             // 验证状态转换合法性
             validateStateTransition(currentStatus, TransferTaskStatus.canceled);
-            
+
             // 推送取消中状态事件
             String taskTypeDesc = task.getTaskType() == TransferTaskType.upload ? "上传" : "下载";
-            transferSseService.sendStatusEvent(task.getUserId(), taskId, 
+            transferSseService.sendStatusEvent(task.getUserId(), taskId,
                 "cancelling", "正在取消" + taskTypeDesc + "任务");
-            
+
             // 修改状态为已取消
             cacheManager.updateTaskStatus(taskId, TransferTaskStatus.canceled);
-            
+
             // 短暂延迟，确保前端收到消息并停止传输
             try {
                 Thread.sleep(200);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
-            
+
             // 如果是上传任务且已经初始化了分片上传，需要中止分片上传
             if (TransferTaskType.upload.equals(task.getTaskType())
                     && task.getUploadId() != null
@@ -562,19 +551,19 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
 
             // 删除任务记录
             this.removeById(task.getId());
-            
+
             // 清理缓存（包括下载任务的进度记录）
             cacheManager.cleanTask(taskId);
-            
+
             // 推送已取消状态事件
-            transferSseService.sendStatusEvent(task.getUserId(), taskId, 
+            transferSseService.sendStatusEvent(task.getUserId(), taskId,
                 TransferTaskStatus.canceled.name(), taskTypeDesc + "任务已取消");
-            
+
             log.info("取消{}任务成功: taskId={}, taskType={}", taskTypeDesc, taskId, task.getTaskType());
         } catch (Exception e) {
             log.error("取消传输任务异常: taskId={}", taskId, e);
             if (task != null) {
-                transferSseService.sendErrorEvent(task.getUserId(), taskId, 
+                transferSseService.sendErrorEvent(task.getUserId(), taskId,
                     "CANCEL_FAILED", "取消失败: " + e.getMessage());
             }
             throw new StorageOperationException("取消传输任务失败: " + e.getMessage(), e);
@@ -595,12 +584,12 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
             if (task == null) {
                 throw new StorageOperationException("上传任务不存在: " + taskId);
             }
-            
+
             // 验证当前状态是否允许合并
             if (!TransferTaskStatus.uploading.equals(task.getStatus())) {
                 throw new BusinessException("任务状态不正确，当前状态: " + task.getStatus());
             }
-            
+
             Integer uploadedCount = cacheManager.getTransferredChunks(taskId);
             if (!uploadedCount.equals(task.getTotalChunks())) {
                 log.error("分片未全部上传，拒绝合并: taskId={}, uploaded={}, total={}",
@@ -609,14 +598,14 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
                         String.format("分片不完整：已上传 %d/%d", uploadedCount, task.getTotalChunks())
                 );
             }
-            
+
             // 更新状态为 merging
             updateTaskStatus(task, TransferTaskStatus.merging);
-            
+
             // 推送 merging 状态事件
-            transferSseService.sendStatusEvent(task.getUserId(), taskId, 
+            transferSseService.sendStatusEvent(task.getUserId(), taskId,
                 TransferTaskStatus.merging.name(), "正在合并分片");
-            
+
             log.info("状态已更新为 merging: taskId={}", taskId);
             IStorageOperationService storageService = storageServiceFacade.getStorageService(task.getStoragePlatformSettingId());
             Map<Integer, String> chunkETags = cacheManager.getTransferredChunkList(taskId);
@@ -674,7 +663,7 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
             cacheManager.cleanTask(taskId);
 
             // 推送完成事件
-            transferSseService.sendCompleteEvent(task.getUserId(), taskId, 
+            transferSseService.sendCompleteEvent(task.getUserId(), taskId,
                 fileInfo.getId(), fileInfo.getOriginalName(), fileInfo.getSize());
 
             log.info("分片合并成功: taskId={}, fileId={}, fileName={}", taskId, fileInfo.getId(), fileInfo.getOriginalName());
@@ -683,13 +672,13 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
 
         } catch (Exception e) {
             log.error("分片合并失败: taskId={}", taskId, e);
-            
+
             // 推送错误事件
             if (task != null) {
-                transferSseService.sendErrorEvent(task.getUserId(), taskId, 
+                transferSseService.sendErrorEvent(task.getUserId(), taskId,
                     "MERGE_FAILED", "文件合并失败: " + e.getMessage());
             }
-            
+
             throw new StorageOperationException("分片合并失败: " + e.getMessage(), e);
         }
     }
@@ -724,7 +713,7 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
 
     /**
      * 验证状态转换是否合法
-     * 
+     *
      * @param currentStatus 当前状态
      * @param newStatus 目标状态
      * @throws BusinessException 如果状态转换不合法
@@ -734,71 +723,71 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
         if (currentStatus == newStatus) {
             return;
         }
-        
+
         // 根据状态机规则验证转换合法性
         boolean isValid = false;
-        
+
         switch (currentStatus) {
             case initialized:
                 // initialized 可以转换到: checking, failed, canceled
-                isValid = newStatus == TransferTaskStatus.checking 
-                       || newStatus == TransferTaskStatus.failed 
+                isValid = newStatus == TransferTaskStatus.checking
+                       || newStatus == TransferTaskStatus.failed
                        || newStatus == TransferTaskStatus.canceled;
                 break;
-                
+
             case checking:
                 // checking 可以转换到: uploading, completed, failed, canceled
-                isValid = newStatus == TransferTaskStatus.uploading 
-                       || newStatus == TransferTaskStatus.completed 
-                       || newStatus == TransferTaskStatus.failed 
+                isValid = newStatus == TransferTaskStatus.uploading
+                       || newStatus == TransferTaskStatus.completed
+                       || newStatus == TransferTaskStatus.failed
                        || newStatus == TransferTaskStatus.canceled;
                 break;
-                
+
             case uploading:
                 // uploading 可以转换到: paused, merging, failed, canceled
-                isValid = newStatus == TransferTaskStatus.paused 
-                       || newStatus == TransferTaskStatus.merging 
-                       || newStatus == TransferTaskStatus.failed 
+                isValid = newStatus == TransferTaskStatus.paused
+                       || newStatus == TransferTaskStatus.merging
+                       || newStatus == TransferTaskStatus.failed
                        || newStatus == TransferTaskStatus.canceled;
                 break;
-                
+
             case paused:
                 // paused 可以转换到: uploading, downloading, canceled
-                isValid = newStatus == TransferTaskStatus.uploading 
-                       || newStatus == TransferTaskStatus.downloading 
+                isValid = newStatus == TransferTaskStatus.uploading
+                       || newStatus == TransferTaskStatus.downloading
                        || newStatus == TransferTaskStatus.canceled;
                 break;
-                
+
             case merging:
                 // merging 可以转换到: completed, failed
-                isValid = newStatus == TransferTaskStatus.completed 
+                isValid = newStatus == TransferTaskStatus.completed
                        || newStatus == TransferTaskStatus.failed;
                 break;
-                
+
             case failed:
                 // failed 可以转换到: initialized (重试)
                 isValid = newStatus == TransferTaskStatus.initialized;
                 break;
-                
+
             case downloading:
                 // downloading 可以转换到: paused, completed, failed, canceled
-                isValid = newStatus == TransferTaskStatus.paused 
-                       || newStatus == TransferTaskStatus.completed 
-                       || newStatus == TransferTaskStatus.failed 
+                isValid = newStatus == TransferTaskStatus.paused
+                       || newStatus == TransferTaskStatus.completed
+                       || newStatus == TransferTaskStatus.failed
                        || newStatus == TransferTaskStatus.canceled;
                 break;
-                
+
             case completed:
             case canceled:
                 // completed 和 canceled 是终态，不允许转换
                 isValid = false;
                 break;
-                
+
             default:
                 isValid = false;
                 break;
         }
-        
+
         if (!isValid) {
             throw new BusinessException(
                 String.format("非法的状态转换: %s -> %s", currentStatus, newStatus)
@@ -812,7 +801,7 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
     private void updateTaskStatus(FileTransferTask task, TransferTaskStatus newStatus) {
         // 验证状态转换合法性
         validateStateTransition(task.getStatus(), newStatus);
-        
+
         task.setStatus(newStatus);
         task.setUpdatedAt(LocalDateTime.now());
         this.updateById(task);
@@ -900,13 +889,13 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
         String userId = StpUtil.getLoginIdAsString();
         String storagePlatformSettingId = StoragePlatformContextHolder.getConfigId();
         String taskId = null;
-        
+
         try {
             SysUserTransferSetting userSetting = userTransferSettingService.getByUser();
             Integer maxConcurrentDownloads = userSetting != null && userSetting.getConcurrentDownloadQuantity() != null
                     ? userSetting.getConcurrentDownloadQuantity()
                     : 3;
-            
+
             QueryWrapper queryWrapper = new QueryWrapper();
             queryWrapper.where(FILE_TRANSFER_TASK.USER_ID.eq(userId)
                     .and(FILE_TRANSFER_TASK.TASK_TYPE.eq(TransferTaskType.download))
@@ -917,36 +906,36 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
                             TransferTaskStatus.paused
                     )));
             long currentDownloadCount = this.count(queryWrapper);
-            
+
             if (currentDownloadCount >= maxConcurrentDownloads) {
                 throw new BusinessException(
-                    String.format("已达到最大并发下载任务数限制（%d/%d），请等待其他任务完成后再试", 
+                    String.format("已达到最大并发下载任务数限制（%d/%d），请等待其他任务完成后再试",
                         currentDownloadCount, maxConcurrentDownloads)
                 );
             }
-            
+
             FileInfo fileInfo = fileInfoService.getById(cmd.getFileId());
             if (fileInfo == null) {
                 throw new BusinessException("文件不存在");
             }
-            
+
             if (!fileInfo.getUserId().equals(userId)) {
                 throw new BusinessException("无权限下载该文件");
             }
-            
-            IStorageOperationService storageService = 
+
+            IStorageOperationService storageService =
                 storageServiceFacade.getStorageService(fileInfo.getStoragePlatformSettingId());
             if (!storageService.isFileExist(fileInfo.getObjectKey())) {
                 throw new BusinessException("文件在存储服务中不存在");
             }
-            
+
             Long chunkSize = cmd.getChunkSize();
             if (chunkSize == null || chunkSize <= 0) {
                 chunkSize = userTransferSettingService.getChunkSize(userId);
             }
-            
+
             int totalChunks = calculateTotalChunks(fileInfo.getSize(), chunkSize);
-            
+
             taskId = IdUtil.fastSimpleUUID();
             FileTransferTask task = new FileTransferTask();
             task.setTaskId(taskId);
@@ -964,20 +953,20 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
             task.setStoragePlatformSettingId(fileInfo.getStoragePlatformSettingId());
             task.setStatus(TransferTaskStatus.initialized);
             task.setStartTime(LocalDateTime.now());
-            
+
             this.save(task);
             cacheManager.cacheTask(task);
             cacheManager.recordStartTime(taskId);
-            
+
             Set<Integer> downloadedChunks = getDownloadedChunks(taskId);
-            
-            transferSseService.sendStatusEvent(userId, taskId, 
+
+            transferSseService.sendStatusEvent(userId, taskId,
                 TransferTaskStatus.initialized.name(), "下载任务初始化成功");
-            
-            log.info("初始化下载任务成功: taskId={}, fileId={}, fileName={}, totalChunks={}, currentDownloads={}/{}", 
-                taskId, cmd.getFileId(), fileInfo.getDisplayName(), totalChunks, 
+
+            log.info("初始化下载任务成功: taskId={}, fileId={}, fileName={}, totalChunks={}, currentDownloads={}/{}",
+                taskId, cmd.getFileId(), fileInfo.getDisplayName(), totalChunks,
                 currentDownloadCount + 1, maxConcurrentDownloads);
-            
+
             return InitDownloadResultVO.builder()
                 .taskId(taskId)
                 .fileName(fileInfo.getDisplayName())
@@ -986,10 +975,10 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
                 .chunkSize(chunkSize)
                 .downloadedChunks(downloadedChunks)
                 .build();
-                
+
         } catch (BusinessException e) {
             log.error("初始化下载任务失败: fileId={}", cmd.getFileId(), e);
-            
+
             if (taskId != null) {
                 if (e.getMessage().contains("无权限")) {
                     downloadExceptionHandler.handlePermissionDenied(taskId, userId, cmd.getFileId());
@@ -1002,9 +991,9 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
             throw e;
         } catch (Exception e) {
             log.error("初始化下载任务失败: fileId={}", cmd.getFileId(), e);
-            
+
             if (taskId != null) {
-                downloadExceptionHandler.handleDownloadTaskFailed(taskId, 
+                downloadExceptionHandler.handleDownloadTaskFailed(taskId,
                     "初始化下载任务失败: " + e.getMessage(), e);
             }
             throw new StorageOperationException("初始化下载任务失败: " + e.getMessage(), e);
@@ -1022,70 +1011,68 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
     @Override
     public InputStream downloadChunk(String taskId, Integer chunkIndex) {
         FileTransferTask task = null;
-        
+
         try {
             task = getTaskFromCacheOrDB(taskId);
-            
+
             if (task.getTaskType() != TransferTaskType.download) {
                 throw new BusinessException("任务类型不正确，期望: download，实际: " + task.getTaskType());
             }
-            
+
             if (chunkIndex < 0 || chunkIndex >= task.getTotalChunks()) {
                 throw new BusinessException(
                     String.format("分片索引无效: %d，有效范围: [0, %d)", chunkIndex, task.getTotalChunks())
                 );
             }
-            
+
             long startByte = (long) chunkIndex * task.getChunkSize();
             long endByte = Math.min(startByte + task.getChunkSize() - 1, task.getFileSize() - 1);
-            
-            log.info("下载分片: taskId={}, chunkIndex={}, range=[{}, {}]", 
+
+            log.info("下载分片: taskId={}, chunkIndex={}, range=[{}, {}]",
                 taskId, chunkIndex, startByte, endByte);
-            
-            IStorageOperationService storageService = 
+
+            IStorageOperationService storageService =
                 storageServiceFacade.getStorageService(task.getStoragePlatformSettingId());
             InputStream inputStream = storageService.downloadFileRange(
                 task.getObjectKey(), startByte, endByte);
-            
+
             SysUserTransferSetting userSetting = userTransferSettingService.getByUser();
-            if (userSetting != null && userSetting.getDownloadSpeedLimit() != null 
+            if (userSetting != null && userSetting.getDownloadSpeedLimit() != null
                     && userSetting.getDownloadSpeedLimit() > 0) {
                 long maxBytesPerSecond = (long) userSetting.getDownloadSpeedLimit() * 1024 * 1024;
                 inputStream = new com.xddcodec.fs.file.utils.ThrottledInputStream(inputStream, maxBytesPerSecond);
-                log.debug("应用下载速率限制: taskId={}, speedLimit={} MB/s", 
+                log.debug("应用下载速率限制: taskId={}, speedLimit={} MB/s",
                     taskId, userSetting.getDownloadSpeedLimit());
             }
-            
-            CompletableFuture.runAsync(() -> {
-                try {
-                    markChunkDownloaded(taskId, chunkIndex);
-                } catch (Exception e) {
-                    log.error("记录下载进度失败: taskId={}, chunkIndex={}", taskId, chunkIndex, e);
-                }
-            }, chunkUploadExecutor);
-            
+
+            try {
+                markChunkDownloaded(taskId, chunkIndex);
+            } catch (Exception e) {
+                log.error("记录下载进度失败: taskId={}, chunkIndex={}", taskId, chunkIndex, e);
+            }
+
             return inputStream;
-            
+
         } catch (BusinessException e) {
             log.error("下载分片失败: taskId={}, chunkIndex={}", taskId, chunkIndex, e);
-            
+
             // 处理业务异常
             if (task != null) {
                 if (e.getMessage().contains("分片索引无效")) {
-                    downloadExceptionHandler.handleChunkDownloadFailed(taskId, chunkIndex, 
+                    downloadExceptionHandler.handleChunkDownloadFailed(taskId, chunkIndex,
                         "分片索引无效", e);
                 } else if (e.getMessage().contains("任务类型不正确")) {
-                    downloadExceptionHandler.handleChunkDownloadFailed(taskId, chunkIndex, 
+                    downloadExceptionHandler.handleChunkDownloadFailed(taskId, chunkIndex,
                         "任务类型不正确", e);
                 } else {
-                    downloadExceptionHandler.handleChunkDownloadFailed(taskId, chunkIndex, 
+                    downloadExceptionHandler.handleChunkDownloadFailed(taskId, chunkIndex,
                         e.getMessage(), e);
                 }
             }
             throw e;
         } catch (StorageOperationException e) {
             log.error("存储读取失败: taskId={}, chunkIndex={}", taskId, chunkIndex, e);
-            
+
             // 处理存储操作异常
             if (task != null) {
                 downloadExceptionHandler.handleStorageReadFailed(taskId, task.getObjectKey(), e);
@@ -1093,10 +1080,10 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
             throw e;
         } catch (Exception e) {
             log.error("下载分片失败: taskId={}, chunkIndex={}", taskId, chunkIndex, e);
-            
+
             // 处理其他异常
             if (task != null) {
-                downloadExceptionHandler.handleChunkDownloadFailed(taskId, chunkIndex, 
+                downloadExceptionHandler.handleChunkDownloadFailed(taskId, chunkIndex,
                     "下载分片失败: " + e.getMessage(), e);
             }
             throw new StorageOperationException("下载分片失败: " + e.getMessage(), e);
@@ -1118,47 +1105,47 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
                 log.debug("分片已记录，跳过: taskId={}, chunkIndex={}", taskId, chunkIndex);
                 return;
             }
-            
+
             FileTransferTask task = getTaskFromCacheOrDB(taskId);
-            
+
             cacheManager.sSetAndTime(chunksKey, 7 * 24 * 60 * 60, chunkIndex);
-            
+
             Long downloadedCount = cacheManager.sGetSetSize(chunksKey);
             task.setUploadedChunks(downloadedCount.intValue());
             this.updateById(task);
-            
+
             long chunkBytes = task.getChunkSize();
             if (chunkIndex == task.getTotalChunks() - 1) {
                 long lastChunkSize = task.getFileSize() - ((long) chunkIndex * task.getChunkSize());
                 chunkBytes = lastChunkSize;
             }
             cacheManager.recordTransferredBytes(taskId, chunkBytes);
-            
+
             long downloadedBytes = cacheManager.getTransferredBytes(taskId);
-            transferSseService.sendProgressEvent(task.getUserId(), taskId, 
+            transferSseService.sendProgressEvent(task.getUserId(), taskId,
                 downloadedBytes, task.getFileSize(), downloadedCount.intValue(), task.getTotalChunks());
-            
-            log.info("记录下载进度: taskId={}, chunkIndex={}, progress={}/{}", 
+
+            log.info("记录下载进度: taskId={}, chunkIndex={}, progress={}/{}",
                 taskId, chunkIndex, downloadedCount, task.getTotalChunks());
-            
+
             if (downloadedCount.intValue() >= task.getTotalChunks()) {
                 updateTaskStatus(task, TransferTaskStatus.completed);
                 task.setCompleteTime(LocalDateTime.now());
                 this.updateById(task);
-                
-                transferSseService.sendCompleteEvent(task.getUserId(), taskId, 
+
+                transferSseService.sendCompleteEvent(task.getUserId(), taskId,
                     task.getFileName(), task.getFileName(), task.getFileSize());
-                
+
                 try {
                     cacheManager.deleteKey(chunksKey);
                     log.debug("清理下载分片记录: taskId={}", taskId);
                 } catch (Exception cleanupEx) {
                     log.warn("清理下载分片记录失败: taskId={}", taskId, cleanupEx);
                 }
-                
+
                 log.info("下载任务完成: taskId={}, fileName={}", taskId, task.getFileName());
             }
-            
+
         } catch (Exception e) {
             log.error("记录下载进度失败: taskId={}, chunkIndex={}", taskId, chunkIndex, e);
             // 不抛出异常，避免影响下载流程
@@ -1177,11 +1164,11 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
         try {
             String chunksKey = "download:chunks:" + taskId;
             Set<Object> chunks = cacheManager.sGet(chunksKey);
-            
+
             if (chunks == null || chunks.isEmpty()) {
                 return Collections.emptySet();
             }
-            
+
             // 转换为 Integer Set
             Set<Integer> result = new HashSet<>();
             for (Object chunk : chunks) {
@@ -1195,10 +1182,10 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
                     }
                 }
             }
-            
+
             log.debug("查询已下载分片: taskId={}, count={}", taskId, result.size());
             return result;
-            
+
         } catch (Exception e) {
             log.error("查询已下载分片失败: taskId={}", taskId, e);
             return Collections.emptySet();
@@ -1210,15 +1197,15 @@ public class FileTransferTaskServiceImpl extends ServiceImpl<FileTransferTaskMap
         if (StringUtils.isBlank(taskId)) {
             throw new BusinessException("任务ID不能为空");
         }
-        
+
         QueryWrapper queryWrapper = QueryWrapper.create()
                 .where(FILE_TRANSFER_TASK.TASK_ID.eq(taskId));
-        
+
         FileTransferTask task = this.getOne(queryWrapper);
         if (task == null) {
             throw new BusinessException("任务不存在: " + taskId);
         }
-        
+
         return task;
     }
 
